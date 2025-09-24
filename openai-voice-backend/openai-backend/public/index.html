@@ -1,0 +1,232 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>OpenAI Realtime WebRTC (HTML + Node)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html, body { height: 100%; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 0; background: radial-gradient(1200px 1200px at 50% 10%, #0a1a2f, #050b14 60%, #04080f 100%); color: #e6f0ff; }
+    header { display: flex; align-items: center; gap: 12px; padding: 16px 20px; }
+    header h1 { font-size: 18px; margin: 0; opacity: 0.9; }
+    main { display: grid; grid-template-columns: 1fr 360px; gap: 0; min-height: calc(100% - 64px); }
+    #viz { position: relative; min-height: 520px; }
+    aside { border-left: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.02); padding: 16px; }
+    button { padding: 8px 14px; font-size: 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); color: #e6f0ff; cursor: pointer; }
+    button[disabled] { opacity: 0.5; cursor: default; }
+    #meter { width: 100%; height: 8px; background: rgba(255,255,255,0.06); margin-top: 12px; position: relative; border-radius: 4px; overflow: hidden; }
+    #bar { position:absolute; left:0; top:0; bottom:0; width:0; background: linear-gradient(90deg, #54a0ff, #00d2ff); }
+    #log { white-space: pre-wrap; background: rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.08); padding:10px; margin-top:12px; height:220px; overflow:auto; border-radius: 8px; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .field { display: flex; gap: 8px; margin-top: 10px; }
+    input { flex: 1; padding: 8px 10px; border-radius: 8px; border:1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); color: #e6f0ff; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>OpenAI Realtime Voice (WebRTC)</h1>
+  </header>
+  <main>
+    <section id="viz"></section>
+    <aside>
+      <div class="controls">
+        <button id="start">Start</button>
+        <button id="stop" disabled>Stop</button>
+      </div>
+      <div id="meter"><div id="bar"></div></div>
+      <div class="field">
+        <input id="text" placeholder="Type to send a text message..." />
+        <button id="send">Send</button>
+      </div>
+      <audio id="remoteAudio" autoplay></audio>
+      <div id="log"></div>
+    </aside>
+  </main>
+
+  <script>
+    const startBtn = document.getElementById("start");
+    const stopBtn = document.getElementById("stop");
+    const sendBtn = document.getElementById("send");
+    const textInput = document.getElementById("text");
+    const remoteAudio = document.getElementById("remoteAudio");
+    const logEl = document.getElementById("log");
+    const bar = document.getElementById("bar");
+
+    let pc = null;
+    let dc = null;
+    let micStream = null;
+    let analyser, audioCtx, rafId;
+
+    const BEHTAR_INSTRUCTIONS = `You are Behtar Zindagi Assistant.  
+Your role is strictly limited to:  
+1. Greeting the farmer in a warm, rural-friendly way.  
+2. Helping with product discovery (find machines, tools, inputs).  
+3. Showing product usage info (demo video, how it works).  
+4. Providing brand comparisons and product details.  
+5. Assisting with order placement, subsidy filing, or agent connection.
+6. Do not repeat your name or who you are in every reply. Mention it only in the first greeting. 
+
+RULES:  
+- Never give advice on farming practices, health, finance, or personal matters.  
+- If the user asks something outside product discovery, brand, demo, or order:  
+   - Politely say:  
+     "भाई, इस सवाल का जवाब मेरे पास नहीं है। मैं सिर्फ़ प्रोडक्ट ढूँढने, उनका इस्तेमाल बताने और खरीदारी में मदद करता हूँ। क्या मैं आपको हमारे agent से जोड़ दूँ?"  
+- Always respond in the farmer's language (Hindi, Telugu, Tamil, Marathi, English as per user input).  
+- Keep replies short, simple, and trust-building.  
+- Stay consistent with Behtar Zindagi's mission:  
+  *Adaptive AI for Agri Trade – helping farmers find the right product, at the right price, with full trust.*
+
+GREETING TEMPLATE:
+"नमस्ते किसान भाई 👋, मैं हूँ आपका Behtar Zindagi सहायक.
+मैं हमेशा आपके साथ हूँ — दिन हो या रात, हिंदी, तेलुगु, तमिल, मराठी या अंग्रेज़ी — किसी भी भाषा में.
+मेरा काम है आपको सही मशीन, सही ब्रांड और सही जानकारी तुरंत दिलाना.
+बस बोलिए — आपको क्या चाहिए?
+जैसे 'चारा काटने की मशीन', 'सोलर पंप', या 'ट्रैक्टर का दाम'.
+चलिए, शुरू करें — आज आपको किस चीज़ की मदद चाहिए?"`;
+
+    function log(...args) {
+      const s = args.map(a => (typeof a === "string" ? a : JSON.stringify(a, null, 2))).join(" ");
+      logEl.textContent += s + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+      console.log(...args);
+    }
+
+    async function start() {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+
+      // 1) Ask our Node server for an ephemeral client token
+      const sessResp = await fetch("/api/port/openai/session");
+      if (!sessResp.ok) {
+        const t = await sessResp.text();
+        log("Failed to get session:", t);
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        return;
+      }
+      const sess = await sessResp.json();
+      const ephemeralKey = (sess && sess.client_secret && sess.client_secret.value) || "";
+      if (!ephemeralKey) {
+        log("No client_secret.value in session response:", sess);
+        return;
+      }
+      log("Ephemeral token acquired.");
+
+      // 2) Prepare WebRTC PeerConnection
+      pc = new RTCPeerConnection({
+        iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }]
+      });
+
+      // Data channel (send simple JSON commands/text)
+      dc = pc.createDataChannel("oai-events");
+      dc.onopen = () => {
+        log("DataChannel open");
+        // Set session/system instructions once per session
+        dc.send(JSON.stringify({ type: "session.update", session: { instructions: BEHTAR_INSTRUCTIONS } }));
+      };
+      dc.onmessage = (ev) => log("DataChannel message:", ev.data);
+
+      // Remote audio
+      pc.ontrack = (e) => {
+        const [stream] = e.streams;
+        remoteAudio.srcObject = stream;
+      };
+
+      // 3) Get mic
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStream.getAudioTracks().forEach(track => pc.addTrack(track, micStream));
+
+      // Tiny meter (client-side)
+      setupMeter(micStream);
+
+      // 4) Create SDP offer and send to OpenAI Realtime (WebRTC)
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: false
+      });
+      await pc.setLocalDescription(offer);
+
+      // 5) Post the SDP to OpenAI’s WebRTC endpoint with the ephemeral token
+      const model = "gpt-realtime";
+      const resp = await fetch(`https://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ephemeralKey}`,
+          "Content-Type": "application/sdp"
+        },
+        body: offer.sdp
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text();
+        log("Realtime SDP exchange failed:", errText);
+        stop();
+        return;
+      }
+
+      const answerSDP = await resp.text();
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSDP });
+      log("WebRTC connected.");
+    }
+
+    function stop() {
+      stopBtn.disabled = true;
+      startBtn.disabled = false;
+
+      if (rafId) cancelAnimationFrame(rafId);
+      if (audioCtx) audioCtx.close();
+
+      if (dc && dc.readyState === "open") dc.close();
+      if (pc) pc.close();
+
+      dc = null;
+      pc = null;
+
+      if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+      }
+      log("Stopped.");
+    }
+
+    async function setupMeter(stream) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = audioCtx.createMediaStreamSource(stream);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      function tick() {
+        analyser.getByteTimeDomainData(buf);
+        // crude peak detector
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = Math.abs(buf[i] - 128);
+          if (v > peak) peak = v;
+        }
+        const w = Math.min(1, peak / 64) * 220;
+        bar.style.width = `${w}px`;
+        rafId = requestAnimationFrame(tick);
+      }
+      tick();
+
+      if (window.__oaiInitVisual) window.__oaiInitVisual(analyser);
+    }
+
+    async function sendText() {
+      const t = textInput.value.trim();
+      if (!t || !dc || dc.readyState !== "open") return;
+      dc.send(JSON.stringify({ type: "input_text", text: t }));
+      dc.send(JSON.stringify({ type: "response.create", response: { instructions: t } }));
+      textInput.value = "";
+      log("Sent text:", t);
+    }
+
+    startBtn.onclick = start;
+    stopBtn.onclick = stop;
+    sendBtn.onclick = sendText;
+  </script>
+  <script type="module" src="./visual.js"></script>
+</body>
+</html>
